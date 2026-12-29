@@ -453,9 +453,38 @@ RULES = {
             "binding",
             "evidence-quality",
         ),
+        _rule(
+            "WAC-046",
+            "Assertion signature verification failed",
+            Severity.CRITICAL,
+            "The cryptographic assertion signature failed verification against the "
+            "credential public key.",
+            "Reject the authentication ceremony and verify the stored credential public key, "
+            "algorithm, authenticatorData, and clientDataJSON hash.",
+            "sctn-verifying-assertion",
+            "crypto",
+            "signature",
+            "binding",
+        ),
+        _rule(
+            "WAC-047",
+            "Attestation cryptographic verification failed",
+            Severity.CRITICAL,
+            "The attestation statement signature or certificate failed cryptographic verification.",
+            "Reject the registration ceremony and verify the attestation format, signature, "
+            "certificate constraints, and trust anchors.",
+            "sctn-attestation",
+            "crypto",
+            "attestation",
+            "signature",
+        ),
     )
 }
 
 
 def list_rules() -> list[Rule]:
     return [RULES[key] for key in sorted(RULES)]
+
+
+def get_rule(rule_id: str) -> Rule | None:
+    return RULES.get(rule_id.strip().upper())

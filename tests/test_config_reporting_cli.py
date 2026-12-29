@@ -86,4 +86,39 @@ def test_cli_findings_and_baseline(tmp_path, capsys) -> None:
 def test_rules_command(capsys) -> None:
     assert main(["rules"]) == 0
     output = capsys.readouterr().out
-    assert "WAC-001" in output and "WAC-045" in output
+    assert (
+        "WAC-001" in output and "WAC-045" in output and "WAC-046" in output and "WAC-047" in output
+    )
+
+
+def test_explain_command_and_flag(capsys) -> None:
+    assert main(["explain", "WAC-003"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "WAC-003" in out and "Rationale:" in out and "Remediation:" in out and "References:" in out
+    )
+
+    assert main(["--explain", "wac-046"]) == 0
+    out_flag = capsys.readouterr().out
+    assert "WAC-046" in out_flag and "critical" in out_flag
+
+    assert main(["explain", "WAC-047", "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["id"] == "WAC-047" and payload["severity"] == "critical"
+
+    assert main(["explain", "WAC-999"]) == 3
+    assert "unknown rule ID" in capsys.readouterr().err
+
+    assert main([]) == 2
+    capsys.readouterr()
+
+
+def test_config_verify_crypto(tmp_path) -> None:
+    valid = tmp_path / "crypto.toml"
+    valid.write_text("[policy]\nverify_crypto = false\n")
+    assert load_policy(valid).verify_crypto is False
+
+    invalid = tmp_path / "bad_crypto.toml"
+    invalid.write_text('[policy]\nverify_crypto = "auto"\n')
+    with pytest.raises(ConfigError):
+        load_policy(invalid)

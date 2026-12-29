@@ -36,10 +36,11 @@ checks cannot provide evidence of authenticity.
 - Attestation and user-handle privacy signals.
 - Deterministic, secret-minimized evidence for human review and CI.
 
-## Out of scope in 0.1
+## Out of scope in 0.2
 
-- Verifying assertion or attestation signatures.
-- Building and validating X.509 attestation trust paths.
+- Building and validating X.509 attestation trust paths against external root CA
+  trust stores (basic `packed`/`fido-u2f` signature and leaf certificate checks are
+  supported with `webauthn-audit[crypto]`).
 - Querying or caching FIDO Metadata Service statements.
 - Proving that a challenge was generated randomly, stored server-side, used once,
   or expired after the ceremony.

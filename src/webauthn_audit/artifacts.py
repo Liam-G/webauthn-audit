@@ -26,6 +26,7 @@ class AuthenticatorData:
     credential_id: bytes | None = None
     credential_public_key: dict[Any, Any] | None = None
     extensions: dict[Any, Any] | None = None
+    raw: bytes = b""
 
     @property
     def up(self) -> bool:
@@ -87,11 +88,18 @@ def response_kind(value: Any) -> str | None:
     return None
 
 
-def parse_client_data(response: dict[str, Any]) -> dict[str, Any]:
+def parse_client_data_raw(response: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
     body = response.get("response")
     if not isinstance(body, dict):
         raise DecodeError("response must be an object")
-    return json_from_b64url(body.get("clientDataJSON"), field="response.clientDataJSON")
+    encoded = body.get("clientDataJSON")
+    raw = b64url_decode(encoded, field="response.clientDataJSON")
+    return json_from_b64url(encoded, field="response.clientDataJSON"), raw
+
+
+def parse_client_data(response: dict[str, Any]) -> dict[str, Any]:
+    data, _ = parse_client_data_raw(response)
+    return data
 
 
 def parse_attestation_object(response: dict[str, Any]) -> tuple[str, dict[Any, Any], bytes]:
@@ -155,6 +163,7 @@ def parse_authenticator_data(raw: bytes) -> AuthenticatorData:
         credential_id=credential_id,
         credential_public_key=credential_key,
         extensions=extensions,
+        raw=raw,
     )
 
 

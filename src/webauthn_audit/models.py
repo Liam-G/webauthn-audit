@@ -74,6 +74,7 @@ class Policy:
     previous_sign_count: int | None = None
     fail_on: Severity = Severity.MEDIUM
     suppress: frozenset[str] = frozenset()
+    verify_crypto: bool | None = None
 
     @classmethod
     def for_profile(cls, name: str) -> Policy:

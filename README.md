@@ -3,7 +3,8 @@
 `webauthn-audit` is an offline-first security auditor for WebAuthn and passkey
 options, credential responses, and complete ceremonies. It correlates what a
 relying party issued with what the browser and authenticator returned, parses
-the signed binary evidence, and produces deterministic text, JSON, or SARIF.
+the signed binary evidence, optionally verifies cryptographic signatures and
+attestation statements, and produces deterministic text, JSON, or SARIF.
 
 It never contacts an origin, metadata service, or authenticator. Reports contain
 lengths, flags, algorithm identifiers, and hashes where useful—not raw challenges,
@@ -25,18 +26,30 @@ credential IDs, signatures, user handles, public keys, or certificates.
   signature counters, AAGUID, credential ID, COSE public key, and extension output;
 - cross-artifact bindings: issued/returned challenge, offered/returned algorithm,
   `allowCredentials`, user handle, RP ID, origin, and previous signature counter;
+- optional cryptographic verification (`webauthn-audit[crypto]`) for assertion
+  signatures (`ES256`, `ES384`, `ES512`, `RS256`, `PS256`, `EdDSA`) and `packed`
+  (self and `x5c`) / `fido-u2f` attestation statements;
 - baseline suppression for gradual adoption and SARIF 2.1.0 for GitHub code scanning.
 
-The initial catalog contains 45 stable rule IDs. Run `webauthn-audit rules` to
-list every rule and its normative WebAuthn reference.
+The catalog contains 47 stable rule IDs. Run `webauthn-audit rules` to list every
+rule and its normative WebAuthn reference, or `webauthn-audit explain WAC-046`
+(or `--explain WAC-046`) to inspect a rule's rationale, specification link, and
+remediation.
 
 ## Install
 
-Requires Python 3.10 or newer and has no runtime dependency on Python 3.11+.
+Requires Python 3.10 or newer and has zero mandatory runtime dependencies on
+Python 3.11+.
 
 ```bash
-python -m pip install -e .
+python -m pip install webauthn-audit
 webauthn-audit --version
+```
+
+To enable optional cryptographic signature and attestation verification:
+
+```bash
+python -m pip install 'webauthn-audit[crypto]'
 ```
 
 ## Quick start
@@ -55,6 +68,14 @@ webauthn-audit lint ceremony.json \
   --fail-on medium
 ```
 
+Inspect any catalog rule from the CLI:
+
+```bash
+webauthn-audit explain WAC-046
+webauthn-audit --explain WAC-003
+webauthn-audit explain WAC-046 --format json
+```
+
 Create SARIF:
 
 ```bash
@@ -65,7 +86,38 @@ webauthn-audit lint ceremony.json \
 ```
 
 Exit codes are `0` for clean/below threshold, `2` when findings meet the failure
-threshold, and `3` for invalid input, configuration, or output errors.
+threshold, and `3` for invalid input, configuration, missing `[crypto]` extra,
+or output errors.
+
+## Optional cryptographic verification (`[crypto]`)
+
+When `cryptography` is installed (`pip install 'webauthn-audit[crypto]'`),
+`webauthn-audit` automatically verifies cryptographic proofs whenever the
+required inputs are present:
+
+- **Assertions (`WAC-046`)**: when `expected.credentialPublicKey` (base64url
+  CBOR COSE key or JSON COSE key map) and `response.signature` are present,
+  verifies the signature over `authenticatorData || SHA-256(clientDataJSON)` for
+  `ES256` (-7, P-256), `ES384` (-35, P-384), `ES512` (-36, P-521), `RS256` (-257),
+  `PS256` (-37), and `EdDSA` (-8, Ed25519).
+- **Attestation (`WAC-047`)**: verifies `packed` (both self-attestation and `x5c`
+  leaf signature, X.509 v3, BasicConstraints `CA=false`, validity window,
+  optional AAGUID extension, and intermediate chain signatures) and `fido-u2f`
+  (`0x00 || rpIdHash || clientDataHash || credId || 0x04 || x || y`).
+
+Control cryptographic verification explicitly via CLI flags or config:
+
+```bash
+# Require cryptographic verification (exits 3 with install hint if [crypto] is absent)
+webauthn-audit lint ceremony.json --verify-crypto
+
+# Disable cryptographic verification even if cryptography is installed
+webauthn-audit lint ceremony.json --no-verify-crypto
+```
+
+Without `cryptography` installed, default execution gracefully skips
+cryptographic verification and records `cryptoVerification.status = "unavailable"`
+in report observations.
 
 ## Paired ceremony format
 
@@ -104,8 +156,9 @@ Correlation checks require the issued options and returned credential together:
 }
 ```
 
-For authentication use `requestOptions`, and optionally put `previousSignCount`
-and the expected base64url `userHandle` under `expected`.
+For authentication use `requestOptions`, and optionally put `previousSignCount`,
+the expected base64url `userHandle`, and the stored base64url CBOR
+`credentialPublicKey` under `expected`.
 
 Inputs should come from test systems or deliberately sanitized captures. Never
 commit production ceremonies: public keys, credential IDs and attestation
@@ -139,6 +192,7 @@ allowed_attestation_formats = ["none", "packed", "apple"]
 previous_sign_count = 41
 fail_on = "medium"
 suppress = []
+# verify_crypto = true  # optional: true, false, or omit for auto
 ```
 
 Envelope `expected` values describe a particular ceremony and take precedence
@@ -168,29 +222,47 @@ permissions:
   security-events: write
 
 - uses: actions/checkout@v4
-- uses: Liam-G/webauthn-audit@v1
+- uses: Liam-G/webauthn-audit@v0.2.0
   with:
     artifacts: "tests/webauthn"
     profile: passkey
+    config: "webauthn-audit.toml"
     fail-on: medium
+    verify-crypto: "true"
 ```
 
-The bundled action installs the checked-out project, writes SARIF, and uploads it
-when GitHub code scanning is available. For forks or restricted repositories,
-run the CLI directly and upload the artifact according to local policy.
+The bundled composite action caches pip downloads, installs `webauthn-audit`
+(including `[crypto]` when `verify-crypto: "true"`), writes SARIF, and uploads it
+via `github/codeql-action/upload-sarif@v4` when GitHub code scanning is available.
+For forks or restricted repositories, run the CLI directly and upload the artifact
+according to local policy.
 
 ## Security boundaries and intentional limitations
 
-`webauthn-audit` validates captured structure and consistency. Version 0.1 does
-not perform attestation certificate-chain validation, FIDO Metadata Service
-lookups, assertion signature verification, Public Suffix List resolution, or
-browser automation. Those operations require additional trusted inputs or
-network/state boundaries and must not be silently approximated.
+`webauthn-audit` validates captured structure, cross-artifact bindings, and
+(when `[crypto]` is installed) assertion signatures and `packed`/`fido-u2f`
+attestation cryptography. Version 0.2 still does not perform root CA trust-store
+attestation chain validation, FIDO Metadata Service lookups, Public Suffix List
+resolution, or browser automation. Those operations require external trust stores
+or network/state boundaries and must not be silently approximated.
 
 The RP-ID suffix check is deliberately conservative but cannot prove that a
 suffix is registrable without a Public Suffix List. Browsers remain the final
 authority during option processing; servers must still validate exact configured
 RP IDs and origins.
+
+## Webcracy Auth Audit Suite
+
+`webauthn-audit` is part of the offline-first authentication security auditing
+suite maintained by [Webcracy.ch](https://webcracy.ch):
+
+- **[jwt-audit](https://github.com/Liam-G/jwt-audit)** — offline JWT/JWS/JWE
+  security auditor for token structure, algorithm confusion, key management, and
+  claim validation;
+- **[oidc-audit](https://github.com/Liam-G/oidc-audit)** — offline OpenID Connect
+  and OAuth 2.0 discovery, metadata, flow, and ID token security auditor;
+- **[webauthn-audit](https://github.com/Liam-G/webauthn-audit)** — offline
+  WebAuthn and passkey ceremony auditor (this repository).
 
 ## References
 
@@ -209,9 +281,10 @@ Machine consumers can use the checked-in
 ## Development
 
 ```bash
-python -m pip install -e '.[dev]'
+python -m pip install -e '.[dev,crypto]'
 pytest
 ruff check .
+ruff format --check .
 mypy src
 ```
 

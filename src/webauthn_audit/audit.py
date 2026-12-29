@@ -10,6 +10,7 @@ from .artifacts import (
     envelope_parts,
     extract_authenticator_data,
     origin_host,
+    parse_client_data_raw,
     response_kind,
     rp_hash,
     rp_id_matches_origin,
@@ -17,6 +18,14 @@ from .artifacts import (
 from .catalog import RULES
 from .cbor import CBORError
 from .codec import DecodeError, b64url_decode, safe_summary
+from .crypto import (
+    is_crypto_available,
+    parse_cose_key_input,
+    require_crypto,
+    verify_assertion_signature,
+    verify_fido_u2f_attestation,
+    verify_packed_attestation,
+)
 from .models import AuditResult, Finding, Location, Policy
 
 VALID_TRANSPORTS = {"usb", "nfc", "ble", "smart-card", "hybrid", "internal"}
@@ -58,6 +67,8 @@ class Auditor:
         self.artifact = "<memory>"
 
     def audit(self, value: Any, artifact: str = "<memory>") -> AuditResult:
+        if self.policy.verify_crypto is True:
+            require_crypto()
         self.artifact = artifact
         self.result.artifacts.append(artifact)
         options, credential, expected = envelope_parts(value)
@@ -69,6 +80,7 @@ class Auditor:
             )
             return self.result
 
+        raw_envelope = value if isinstance(value, dict) else {}
         kind = response_kind(credential) if credential else None
         option_kind = self._option_kind(options) if options else None
         if options:
@@ -81,7 +93,9 @@ class Auditor:
                     "/credential",
                 )
             else:
-                self._audit_credential(credential, kind, options, expected)
+                self._audit_credential(
+                    credential, kind, options, expected, raw_envelope=raw_envelope
+                )
         return self.result
 
     @staticmethod
@@ -336,6 +350,8 @@ class Auditor:
         kind: str,
         options: dict[str, Any] | None,
         expected: dict[str, Any],
+        *,
+        raw_envelope: dict[str, Any] | None = None,
     ) -> None:
         base = "/credential" if options is not None else ""
         if credential.get("type") != "public-key":
@@ -378,6 +394,7 @@ class Auditor:
                     f"Required response field {name} is absent",
                     base + f"/response/{name}",
                 )
+        signature: bytes | None = None
         if kind == "authentication":
             signature = self._decode(
                 body.get("signature"), "response.signature", base + "/response/signature"
@@ -406,10 +423,9 @@ class Auditor:
                 base + "/authenticatorAttachment",
             )
 
+        client_data_raw: bytes | None = None
         try:
-            from .artifacts import parse_client_data
-
-            client_data = parse_client_data(credential)
+            client_data, client_data_raw = parse_client_data_raw(credential)
         except DecodeError as exc:
             self._emit("WAC-001", str(exc), base + "/response/clientDataJSON")
             client_data = None
@@ -425,8 +441,18 @@ class Auditor:
         if kind == "registration":
             self._audit_attestation(fmt, statement, base)
             self._audit_public_key(auth_data, raw_id, options, body, base)
+            if fmt in ("packed", "fido-u2f") and statement is not None:
+                self._audit_attestation_crypto(fmt, statement, auth_data, client_data_raw, base)
         else:
             self._audit_assertion_binding(credential, raw_id, options, expected, base)
+            self._audit_assertion_crypto(
+                auth_data,
+                client_data_raw,
+                signature,
+                expected,
+                raw_envelope or {},
+                base,
+            )
         self._audit_client_extensions(credential, options, base)
 
     def _audit_client_data(
@@ -472,17 +498,16 @@ class Auditor:
                 base + "/response/clientDataJSON/origin",
                 origin=origin,
             )
-        elif origin_host(origin) is None:
-            self._emit(
-                "WAC-005",
-                f"Signed origin {origin!r} is not a valid serialized origin",
-                base + "/response/clientDataJSON/origin",
-                origin=origin,
-            )
         else:
             parsed_origin = origin_host(origin)
-            assert parsed_origin is not None
-            if parsed_origin[0] != "https" and not (
+            if parsed_origin is None:
+                self._emit(
+                    "WAC-005",
+                    f"Signed origin {origin!r} is not a valid serialized origin",
+                    base + "/response/clientDataJSON/origin",
+                    origin=origin,
+                )
+            elif parsed_origin[0] != "https" and not (
                 parsed_origin[0] == "http" and parsed_origin[1] == "localhost"
             ):
                 self._emit(
@@ -666,6 +691,66 @@ class Auditor:
                 base + "/response/attestationObject/attStmt",
             )
 
+    def _audit_attestation_crypto(
+        self,
+        fmt: str,
+        statement: dict[Any, Any],
+        auth_data: AuthenticatorData,
+        client_data_raw: bytes | None,
+        base: str,
+    ) -> None:
+        requirements = ATTESTATION_FIELDS.get(fmt, frozenset())
+        if not requirements.issubset(statement) or client_data_raw is None or not auth_data.raw:
+            return
+        if self.policy.verify_crypto is False:
+            self.result.observations["cryptoVerification"] = {
+                "type": "attestation",
+                "format": fmt,
+                "status": "disabled",
+            }
+            return
+        if not is_crypto_available():
+            self.result.observations["cryptoVerification"] = {
+                "type": "attestation",
+                "format": fmt,
+                "status": "unavailable",
+                "detail": "install webauthn-audit[crypto] to enable cryptographic verification",
+            }
+            return
+        if fmt == "packed":
+            outcome = verify_packed_attestation(
+                statement,
+                auth_data.raw,
+                client_data_raw,
+                auth_data.credential_public_key,
+                aaguid=auth_data.aaguid,
+            )
+        else:
+            outcome = verify_fido_u2f_attestation(
+                statement,
+                auth_data.rp_id_hash,
+                auth_data.credential_id,
+                auth_data.credential_public_key,
+                client_data_raw,
+            )
+        self.result.observations["cryptoVerification"] = {
+            "type": "attestation",
+            "format": fmt,
+            "mode": outcome.mode,
+            "status": outcome.status,
+            "algorithm": outcome.algorithm,
+        }
+        if outcome.status == "failed":
+            self._emit(
+                "WAC-047",
+                f"Attestation cryptographic verification failed ({outcome.detail})",
+                base + "/response/attestationObject/attStmt",
+                format=fmt,
+                mode=outcome.mode,
+                algorithm=outcome.algorithm,
+                reason=outcome.detail,
+            )
+
     def _audit_public_key(
         self,
         data: AuthenticatorData,
@@ -840,6 +925,55 @@ class Auditor:
                     "Returned user handle differs from expected account handle",
                     base + "/response/userHandle",
                 )
+
+    def _audit_assertion_crypto(
+        self,
+        auth_data: AuthenticatorData,
+        client_data_raw: bytes | None,
+        signature: bytes | None,
+        expected: dict[str, Any],
+        raw_envelope: dict[str, Any],
+        base: str,
+    ) -> None:
+        raw_key = expected.get("credentialPublicKey")
+        key_pointer = "/expected/credentialPublicKey"
+        if raw_key is None and "credentialPublicKey" in raw_envelope:
+            raw_key = raw_envelope.get("credentialPublicKey")
+            key_pointer = "/credentialPublicKey"
+        if raw_key is None or signature is None or client_data_raw is None or not auth_data.raw:
+            return
+        if self.policy.verify_crypto is False:
+            self.result.observations["cryptoVerification"] = {
+                "type": "assertion",
+                "status": "disabled",
+            }
+            return
+        if not is_crypto_available():
+            self.result.observations["cryptoVerification"] = {
+                "type": "assertion",
+                "status": "unavailable",
+                "detail": "install webauthn-audit[crypto] to enable cryptographic verification",
+            }
+            return
+        try:
+            cose_key = parse_cose_key_input(raw_key)
+        except (DecodeError, CBORError) as exc:
+            self._emit("WAC-001", str(exc), key_pointer)
+            return
+        outcome = verify_assertion_signature(cose_key, auth_data.raw, client_data_raw, signature)
+        self.result.observations["cryptoVerification"] = {
+            "type": "assertion",
+            "status": outcome.status,
+            "algorithm": outcome.algorithm,
+        }
+        if outcome.status == "failed":
+            self._emit(
+                "WAC-046",
+                f"Assertion signature verification failed ({outcome.detail})",
+                base + "/response/signature",
+                algorithm=outcome.algorithm,
+                reason=outcome.detail,
+            )
 
     def _audit_client_extensions(
         self, credential: dict[str, Any], options: dict[str, Any] | None, base: str

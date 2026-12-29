@@ -51,6 +51,9 @@ or suppress contextual findings in configuration.
 | WAC-043 | critical | Immutable backup-eligibility state changed |
 | WAC-044 | critical | Outer and attested credential IDs differ |
 | WAC-045 | medium | Trusted verification context is incomplete |
+| WAC-046 | critical | Assertion signature verification failed |
+| WAC-047 | critical | Attestation cryptographic verification failed |
 
-Run `webauthn-audit rules` for normative links. The CLI is the canonical,
-version-specific rule inventory.
+Run `webauthn-audit rules` for normative links, or `webauthn-audit explain <RULE_ID>`
+for full rationale and remediation. The CLI is the canonical, version-specific rule
+inventory.

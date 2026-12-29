@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .models import AuditResult, Finding, Policy, Severity
+from .models import AuditResult, Finding, Policy, Rule, Severity
 
 
 def finding_dict(finding: Finding) -> dict[str, Any]:
@@ -189,3 +189,37 @@ def apply_baseline(result: AuditResult, fingerprints: set[str]) -> AuditResult:
         ],
         observations=result.observations,
     )
+
+
+def render_rule_explanation(rule: Rule, *, fmt: str = "text") -> str:
+    if fmt == "json":
+        payload = {
+            "id": rule.id,
+            "title": rule.title,
+            "severity": rule.severity.name.lower(),
+            "tags": list(rule.tags),
+            "description": rule.description,
+            "remediation": rule.remediation,
+            "references": [{"title": ref.title, "url": ref.url} for ref in rule.references],
+        }
+        return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    lines = [
+        f"{rule.id} — {rule.title}",
+        f"Severity:    {rule.severity.name.lower()}",
+    ]
+    if rule.tags:
+        lines.append(f"Tags:        {', '.join(rule.tags)}")
+    lines.extend(
+        (
+            "",
+            "Rationale:",
+            f"  {rule.description}",
+            "",
+            "Remediation:",
+            f"  {rule.remediation}",
+            "",
+            "References:",
+            *(f"  - {ref.title}: {ref.url}" for ref in rule.references),
+        )
+    )
+    return "\n".join(lines) + "\n"

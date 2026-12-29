@@ -1,16 +1,26 @@
 from __future__ import annotations
 
+import importlib
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
+from typing import Any, BinaryIO, Protocol, cast
 
 from .models import Policy, Severity
+
+
+class _TomlLoader(Protocol):
+    TOMLDecodeError: type[Exception]
+
+    def load(self, fp: BinaryIO, /) -> dict[str, Any]: ...
+
+
+def _import_toml() -> _TomlLoader:
+    module_name = "tomllib" if sys.version_info >= (3, 11) else "tomli"
+    return cast(_TomlLoader, importlib.import_module(module_name))
+
+
+tomllib = _import_toml()
 
 POLICY_KEYS = {
     "profile",
@@ -25,6 +35,7 @@ POLICY_KEYS = {
     "previous_sign_count",
     "fail_on",
     "suppress",
+    "verify_crypto",
 }
 
 
@@ -88,6 +99,7 @@ def load_policy(path: Path | None, *, profile: str | None = None) -> Policy:
         "require_discoverable_credentials",
         "allow_cross_origin",
         "allow_related_origins",
+        "verify_crypto",
     ):
         if key in data and not isinstance(data[key], bool):
             raise ConfigError(f"policy.{key} must be a boolean")
@@ -116,4 +128,5 @@ def load_policy(path: Path | None, *, profile: str | None = None) -> Policy:
         previous_sign_count=previous,
         fail_on=threshold,
         suppress=suppressed,
+        verify_crypto=data.get("verify_crypto", policy.verify_crypto),
     )
