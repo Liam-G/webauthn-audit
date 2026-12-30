@@ -177,6 +177,7 @@ def test_release_requires_the_tag_to_match_the_version(
 def test_github_release_does_not_depend_on_pypi() -> None:
     release = job(release_workflow(), "github-release")
     assert "needs: build\n" in release
+    assert "if: github.event_name == 'push'\n" in release
     assert "pypi" not in release.lower()
     # The job has no checkout, so gh cannot infer the repository.
     assert "GH_REPO: ${{ github.repository }}" in release
@@ -184,47 +185,21 @@ def test_github_release_does_not_depend_on_pypi() -> None:
 
 def test_pypi_is_optional_and_can_run_later() -> None:
     workflow = release_workflow()
-    publish = job(workflow, "pypi-publish")
-    assert "vars.PYPI_PUBLISH == 'true'" in publish
-    assert "github.event_name == 'workflow_dispatch'" in publish
+    publish = job(workflow, "publish-pypi")
+    assert "if: github.event_name == 'workflow_dispatch' || vars.PYPI_PUBLISH == 'true'" in publish
     assert re.search(r"workflow_dispatch:\n    inputs:\n      tag:", workflow)
-    assert "github.event_name == 'push'" in job(workflow, "build")
-    # A dispatch input inside a script would be shell injection.
-    assert "${{" not in shell_block(publish, "steps:")
 
 
-@needs_bash
-def test_release_files_and_checksums_reach_pypi_unchanged(tmp_path: Path) -> None:
+def test_pypi_gets_only_files_built_from_the_tag_in_the_same_run() -> None:
     workflow = release_workflow()
-    build = tmp_path / "build"
-    (build / "dist").mkdir(parents=True)
-    wheel, sdist = "webauthn_audit-1-py3-none-any.whl", "webauthn_audit-1.tar.gz"
-    (build / "dist" / wheel).write_text("wheel")
-    (build / "dist" / sdist).write_text("sdist")
-    checksums = shell_block(job(workflow, "build"), "name: Write checksums")
-    assert run_shell(checksums, build, {}).returncode == 0
-    assets = build / "dist"
-    assert {path.name for path in assets.iterdir()} == {wheel, sdist, "SHA256SUMS"}
-
-    script = shell_block(job(workflow, "pypi-publish"), "steps:")
-    # gh release download TAG --dir DIR
-    stub = f'mkdir -p "$5" && cp {assets}/* "$5"/'
-
-    def publish(name: str, tag: str) -> tuple[int, set[str]]:
-        directory = tmp_path / name
-        directory.mkdir()
-        done = run_shell(script, directory, {"TAG_NAME": tag}, gh=stub)
-        dist = directory / "dist"
-        return done.returncode, {path.name for path in dist.iterdir()} if dist.exists() else set()
-
-    assert publish("good", "v1") == (0, {wheel, sdist})
-    for index, bad_tag in enumerate(("--repo=evil/x", "main", "v1; id", "")):
-        assert publish(f"bad-tag-{index}", bad_tag) == (1, set())
-    (assets / "extra-1-py3-none-any.whl").write_text("not in SHA256SUMS")
-    assert publish("extra", "v1") == (1, set())
-    (assets / "extra-1-py3-none-any.whl").rename(tmp_path / "moved")
-    (assets / wheel).write_text("tampered")
-    assert publish("tampered", "v1") == (1, set())
+    assert "ref: refs/tags/${{ inputs.tag || github.ref_name }}" in job(workflow, "build")
+    publish = job(workflow, "publish-pypi")
+    assert "needs: build\n" in publish
+    assert "actions/download-artifact@" in publish
+    assert "run:" not in publish
+    # A dispatch input inside a script would be shell injection.
+    for script in re.findall(r"run: (?:\|\n(?:          .*\n|\n)+|.*\n)", workflow):
+        assert "${{" not in script
 
 
 # --- metadata ------------------------------------------------------------------------------------

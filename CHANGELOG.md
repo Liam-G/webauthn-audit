@@ -38,7 +38,8 @@ tagged or published, so 0.2.1 is the first release that contains it.
   sets no `profile`, the action therefore uses `baseline` where it used `passkey` before.
 - The release workflow checks the tag against the package version and creates the GitHub Release
   with `SHA256SUMS` first. Publishing to PyPI is a separate job that runs only when the repository
-  variable `PYPI_PUBLISH` is `true`, or later by hand for an existing tag.
+  variable `PYPI_PUBLISH` is `true`, or later by hand for an existing tag. Both upload only files
+  built from the tag in the same run.
 
 ## 0.2.0 - 2026-12-29
 
