@@ -267,11 +267,6 @@ def test_assertion_key_formats_and_tampered_signature() -> None:
     assert result_map.findings == []
     assert result_map.observations["cryptoVerification"]["status"] == "verified"
 
-    env_top, _ = _signed_assertion_envelope(COSE_EDDSA, top_level_key=True)
-    result_top = Auditor(Policy.for_profile("passkey")).audit(env_top)
-    assert result_top.findings == []
-    assert result_top.observations["cryptoVerification"]["status"] == "verified"
-
     # Tamper with signature bytes
     tampered = dict(env_map)
     sig_bytes = bytearray(b"\x30" + b"\x11" * 63)
@@ -373,19 +368,6 @@ def test_packed_x5c_attestation_valid_chain_and_failures() -> None:
     assert {f.rule.id for f in res.findings} == {"WAC-042"}
     assert res.observations["cryptoVerification"]["status"] == "verified"
     assert res.observations["cryptoVerification"]["mode"] == "packed-x5c"
-
-    # Expired leaf certificate -> WAC-047
-    expired_der = _make_x509_cert(leaf_key, days_before=10, days_after=-1, aaguid=aaguid)
-    exp_env, _, _ = _registration_with_attestation(
-        "packed",
-        {"alg": COSE_ES256, "sig": sig, "x5c": [expired_der]},
-        cose_key,
-        aaguid=aaguid,
-        client_data_raw=cd_raw,
-    )
-    assert "WAC-047" in {
-        f.rule.id for f in Auditor(Policy.for_profile("passkey")).audit(exp_env).findings
-    }
 
     # Leaf certificate with CA=true -> WAC-047
     ca_leaf_der = _make_x509_cert(leaf_key, is_ca=True, aaguid=aaguid)

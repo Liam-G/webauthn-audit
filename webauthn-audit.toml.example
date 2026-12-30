@@ -10,4 +10,4 @@ allowed_algorithms = [-7, -8, -257]
 allowed_attestation_formats = ["none", "packed", "apple"]
 fail_on = "medium"
 suppress = []
-# verify_crypto = true  # requires pip install 'webauthn-audit[crypto]'
+# verify_crypto = true  # requires the [crypto] extra; anything signed but not verified is a finding

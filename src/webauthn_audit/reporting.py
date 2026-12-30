@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .codec import parse_json
 from .models import AuditResult, Finding, Policy, Rule, Severity
 
 
@@ -20,6 +22,27 @@ def finding_dict(finding: Finding) -> dict[str, Any]:
         "references": [{"title": ref.title, "url": ref.url} for ref in finding.rule.references],
         "fingerprint": finding.fingerprint(),
     }
+
+
+def crypto_outcomes(result: AuditResult) -> dict[str, dict[str, Any]]:
+    """Map each artifact to its cryptographic verification observation."""
+    by_artifact = result.observations.get("byArtifact")
+    if not isinstance(by_artifact, dict):
+        by_artifact = {artifact: result.observations for artifact in result.artifacts[:1]}
+    return {
+        artifact: observations["cryptoVerification"]
+        for artifact, observations in by_artifact.items()
+        if "cryptoVerification" in observations
+    }
+
+
+def _crypto_summary(outcomes: dict[str, dict[str, Any]]) -> str:
+    if len(outcomes) == 1:
+        (outcome,) = outcomes.values()
+        detail = outcome.get("detail")
+        return f"{outcome['status']} ({detail})" if detail else str(outcome["status"])
+    counts = Counter(outcome["status"] for outcome in outcomes.values())
+    return ", ".join(f"{counts[status]} {status}" for status in sorted(counts))
 
 
 def report_dict(result: AuditResult, policy: Policy) -> dict[str, Any]:
@@ -78,6 +101,9 @@ def render_text(result: AuditResult, policy: Policy, *, color: bool = False) -> 
         if findings
         else "Summary: clean"
     )
+    outcomes = crypto_outcomes(result)
+    if outcomes:
+        lines.append(f"Cryptographic verification: {_crypto_summary(outcomes)}")
     return "\n".join(lines) + "\n"
 
 
@@ -140,6 +166,7 @@ def render_sarif(result: AuditResult, policy: Policy) -> str:
                     }
                     for finding in findings
                 ],
+                "properties": {"cryptoVerification": crypto_outcomes(result)},
             }
         ],
     }
@@ -166,7 +193,7 @@ def _score(severity: Severity) -> float:
 
 def baseline_fingerprints(path: Path) -> set[str]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = parse_json(path.read_text(encoding="utf-8"))
         findings = data["findings"]
         if not isinstance(findings, list):
             raise TypeError
@@ -175,7 +202,7 @@ def baseline_fingerprints(path: Path) -> set[str]:
             for item in findings
             if isinstance(item, dict) and isinstance(item.get("fingerprint"), str)
         }
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ValueError(
             f"cannot load baseline {path}: invalid webauthn-audit JSON report"
         ) from exc

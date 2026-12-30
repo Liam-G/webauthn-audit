@@ -6,6 +6,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import NoReturn
 
 from . import __version__
 from .artifacts import ArtifactError
@@ -24,8 +25,16 @@ from .reporting import (
 )
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    """Exit 3 on usage errors: argparse uses 2, which here means that findings exist."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(3, f"{self.prog}: error: {message}\n")
+
+
 def parser() -> argparse.ArgumentParser:
-    root = argparse.ArgumentParser(
+    root = _ArgumentParser(
         prog="webauthn-audit", description="Offline-first WebAuthn/passkey ceremony auditor"
     )
     root.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -50,7 +59,8 @@ def parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="enable or disable optional cryptographic signature/attestation verification "
-        "(default: auto when cryptography is installed)",
+        "(default: auto when cryptography is installed); enabling it makes every signed artifact "
+        "that is not verified a finding",
     )
     lint.add_argument("--no-color", action="store_true")
     commands.add_parser("rules", help="list checks and normative references")
@@ -82,7 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _handle_explain(args.explain)
     if args.command is None:
         arg_parser.print_help(sys.stderr)
-        return 2
+        return 3
     if args.command == "rules":
         for rule in list_rules():
             print(
