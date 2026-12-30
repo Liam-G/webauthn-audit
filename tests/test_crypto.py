@@ -652,5 +652,5 @@ def test_graceful_fallback_when_crypto_disabled_or_unavailable(
     exit_code = main(["lint", str(artifact), "--profile", "passkey", "--verify-crypto"])
     err = capsys.readouterr().err
     assert exit_code == 3
-    assert "pip install 'webauthn-audit[crypto]'" in err
+    assert "pip install 'cryptography>=43,<47'" in err
     assert USER_HANDLE is not None

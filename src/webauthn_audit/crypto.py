@@ -38,7 +38,7 @@ SUPPORTED_ALGORITHMS: dict[int, str] = {
 }
 
 FIDO_AAGUID_OID = "1.3.6.1.4.1.45724.1.1.4"
-CRYPTO_INSTALL_HINT = "install webauthn-audit[crypto] to enable cryptographic verification"
+CRYPTO_INSTALL_HINT = "run pip install 'cryptography>=43,<47' to enable cryptographic verification"
 PACKED_SUBJECT_OU = "Authenticator Attestation"
 COSE_LABEL_PATTERN = re.compile(r"0|-?[1-9][0-9]{0,9}")
 
@@ -71,7 +71,7 @@ def require_crypto() -> None:
     if not is_crypto_available():
         raise CryptoUnavailableError(
             "cryptographic verification requires the optional 'cryptography' package; "
-            "install it with: pip install 'webauthn-audit[crypto]'"
+            "install it with: pip install 'cryptography>=43,<47'"
         )
 
 

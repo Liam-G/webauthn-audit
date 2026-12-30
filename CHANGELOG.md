@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The message about the missing optional dependency suggested installing the extra of this
+  package, which is not on PyPI. It now names `cryptography` itself.
+
 ## 0.2.1 - 2026-12-30
 
 This release corrects the cryptographic verification written for 0.2.0. Version 0.2.0 was never
