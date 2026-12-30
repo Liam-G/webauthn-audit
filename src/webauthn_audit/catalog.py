@@ -472,11 +472,35 @@ RULES = {
             Severity.CRITICAL,
             "The attestation statement signature or certificate failed cryptographic verification.",
             "Reject the registration ceremony and verify the attestation format, signature, "
-            "certificate constraints, and trust anchors.",
+            "and certificate constraints. This tool never checks trust anchors.",
             "sctn-attestation",
             "crypto",
             "attestation",
             "signature",
+        ),
+        _rule(
+            "WAC-048",
+            "Required cryptographic verification not performed",
+            Severity.HIGH,
+            "The policy requires cryptographic verification, but the signature or attestation "
+            "statement in this artifact was not checked.",
+            "Supply the stored key as expected.credentialPublicKey and a complete response, or "
+            "verify algorithms and attestation formats this tool does not support elsewhere.",
+            "sctn-rp-operations",
+            "crypto",
+            "evidence-quality",
+        ),
+        _rule(
+            "WAC-049",
+            "Attestation certificate outside its validity period",
+            Severity.LOW,
+            "The attestation signature is valid, but a certificate in x5c has expired or is not "
+            "yet valid at the time of the audit.",
+            "Confirm that the certificate was valid at registration time and that the relying "
+            "party's attestation policy accepts it.",
+            "sctn-attestation",
+            "crypto",
+            "attestation",
         ),
     )
 }

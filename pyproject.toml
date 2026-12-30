@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "webauthn-audit"
-version = "0.2.0"
+version = "0.2.1"
 description = "Offline-first WebAuthn and passkey ceremony auditor"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -64,7 +64,7 @@ target-version = "py310"
 select = ["E", "F", "I", "B", "UP", "S"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101"]
+"tests/*" = ["S101", "S603"]
 
 [tool.mypy]
 python_version = "3.10"

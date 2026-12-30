@@ -31,7 +31,7 @@ credential IDs, signatures, user handles, public keys, or certificates.
   (self and `x5c`) / `fido-u2f` attestation statements;
 - baseline suppression for gradual adoption and SARIF 2.1.0 for GitHub code scanning.
 
-The catalog contains 47 stable rule IDs. Run `webauthn-audit rules` to list every
+The catalog contains 49 stable rule IDs. Run `webauthn-audit rules` to list every
 rule and its normative WebAuthn reference, or `webauthn-audit explain WAC-046`
 (or `--explain WAC-046`) to inspect a rule's rationale, specification link, and
 remediation.
@@ -42,14 +42,14 @@ Requires Python 3.10 or newer and has zero mandatory runtime dependencies on
 Python 3.11+.
 
 ```bash
-python -m pip install webauthn-audit
+python -m pip install 'webauthn-audit @ git+https://github.com/Liam-G/webauthn-audit@v0.2.1'
 webauthn-audit --version
 ```
 
 To enable optional cryptographic signature and attestation verification:
 
 ```bash
-python -m pip install 'webauthn-audit[crypto]'
+python -m pip install 'webauthn-audit[crypto] @ git+https://github.com/Liam-G/webauthn-audit@v0.2.1'
 ```
 
 ## Quick start
@@ -86,38 +86,55 @@ webauthn-audit lint ceremony.json \
 ```
 
 Exit codes are `0` for clean/below threshold, `2` when findings meet the failure
-threshold, and `3` for invalid input, configuration, missing `[crypto]` extra,
-or output errors.
+threshold, and `3` for invalid usage, input, configuration, missing `[crypto]`
+extra, or output errors.
 
 ## Optional cryptographic verification (`[crypto]`)
 
-When `cryptography` is installed (`pip install 'webauthn-audit[crypto]'`),
-`webauthn-audit` automatically verifies cryptographic proofs whenever the
+When the `[crypto]` extra is installed, `webauthn-audit` automatically verifies cryptographic proofs whenever the
 required inputs are present:
 
 - **Assertions (`WAC-046`)**: when `expected.credentialPublicKey` (base64url
   CBOR COSE key or JSON COSE key map) and `response.signature` are present,
   verifies the signature over `authenticatorData || SHA-256(clientDataJSON)` for
   `ES256` (-7, P-256), `ES384` (-35, P-384), `ES512` (-36, P-521), `RS256` (-257),
-  `PS256` (-37), and `EdDSA` (-8, Ed25519).
+  `PS256` (-37), and `EdDSA` (-8, Ed25519). A `credentialPublicKey` outside
+  `expected` is ignored, because the response could supply it.
 - **Attestation (`WAC-047`)**: verifies `packed` (both self-attestation and `x5c`
-  leaf signature, X.509 v3, BasicConstraints `CA=false`, validity window,
-  optional AAGUID extension, and intermediate chain signatures) and `fido-u2f`
-  (`0x00 || rpIdHash || clientDataHash || credId || 0x04 || x || y`).
+  leaf signature, the certificate requirements of WebAuthn Level 3 §8.2.1, and
+  chain signatures by CA certificates) and `fido-u2f`
+  (`0x00 || rpIdHash || clientDataHash || credId || 0x04 || x || y`). A valid
+  signature by a certificate outside its validity period is reported as `WAC-049`.
 
 Control cryptographic verification explicitly via CLI flags or config:
 
 ```bash
-# Require cryptographic verification (exits 3 with install hint if [crypto] is absent)
+# Require cryptographic verification: anything signed that is not verified is a finding
+# (exits 3 with install hint if [crypto] is absent)
 webauthn-audit lint ceremony.json --verify-crypto
 
 # Disable cryptographic verification even if cryptography is installed
 webauthn-audit lint ceremony.json --no-verify-crypto
 ```
 
-Without `cryptography` installed, default execution gracefully skips
-cryptographic verification and records `cryptoVerification.status = "unavailable"`
-in report observations.
+Text output, JSON `observations.cryptoVerification` (under `observations.byArtifact`
+when several artifacts are audited), and SARIF run properties state the outcome:
+
+| Status | Meaning |
+|---|---|
+| `verified` | The signature is valid |
+| `failed` | The signature, key, or certificate is invalid (`WAC-046`, `WAC-047`) |
+| `unsupported` | This tool cannot verify the algorithm or attestation format |
+| `skipped` | A required input, such as `expected.credentialPublicKey`, is missing or unusable |
+| `unavailable` | The `[crypto]` extra is not installed |
+| `disabled` | Turned off with `--no-verify-crypto` or `verify_crypto = false` |
+| `not-applicable` | Nothing is signed: options only, or attestation format `none` |
+
+By default `unsupported`, `skipped`, and `unavailable` are only stated. With
+`--verify-crypto` or `verify_crypto = true` they are `WAC-048` findings.
+
+A verified attestation certificate has `trustAnchor: "not-checked"`: the signature
+matches the certificate in the response, but nothing shows who issued it.
 
 ## Paired ceremony format
 
@@ -222,17 +239,21 @@ permissions:
   security-events: write
 
 - uses: actions/checkout@v4
-- uses: Liam-G/webauthn-audit@v0.2.0
+- uses: Liam-G/webauthn-audit@v0.2.1
   with:
-    artifacts: "tests/webauthn"
-    profile: passkey
+    artifacts: |
+      tests/webauthn
+      captures/ceremony.json
     config: "webauthn-audit.toml"
-    fail-on: medium
     verify-crypto: "true"
 ```
 
+`profile` and `fail-on` override the configuration file, so leave them out when the
+file should decide; a file without `profile` then uses `baseline`. With neither a
+`config` nor a `profile` input, the action uses `passkey`.
+
 The bundled composite action caches pip downloads, installs `webauthn-audit`
-(including `[crypto]` when `verify-crypto: "true"`), writes SARIF, and uploads it
+(including `[crypto]` unless `verify-crypto: "false"`), writes SARIF, and uploads it
 via `github/codeql-action/upload-sarif@v4` when GitHub code scanning is available.
 For forks or restricted repositories, run the CLI directly and upload the artifact
 according to local policy.
@@ -256,9 +277,9 @@ RP IDs and origins.
 `webauthn-audit` is part of the offline-first authentication security auditing
 suite maintained by [Webcracy.ch](https://webcracy.ch):
 
-- **[jwt-audit](https://github.com/Liam-G/jwt-audit)** — offline JWT/JWS/JWE
-  security auditor for token structure, algorithm confusion, key management, and
-  claim validation;
+- **[jwt-audit](https://github.com/Liam-G/jwt-audit)** — active and offline
+  auditor for signed JWTs (JWS): token structure, algorithm confusion, key
+  management, and claim validation. It does not process encrypted tokens (JWE);
 - **[oidc-audit](https://github.com/Liam-G/oidc-audit)** — offline OpenID Connect
   and OAuth 2.0 discovery, metadata, flow, and ID token security auditor;
 - **[webauthn-audit](https://github.com/Liam-G/webauthn-audit)** — offline

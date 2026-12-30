@@ -109,7 +109,7 @@ def test_explain_command_and_flag(capsys) -> None:
     assert main(["explain", "WAC-999"]) == 3
     assert "unknown rule ID" in capsys.readouterr().err
 
-    assert main([]) == 2
+    assert main([]) == 3
     capsys.readouterr()
 
 

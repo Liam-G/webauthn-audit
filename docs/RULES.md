@@ -53,6 +53,8 @@ or suppress contextual findings in configuration.
 | WAC-045 | medium | Trusted verification context is incomplete |
 | WAC-046 | critical | Assertion signature verification failed |
 | WAC-047 | critical | Attestation cryptographic verification failed |
+| WAC-048 | high | Cryptographic verification was required but not performed |
+| WAC-049 | low | Attestation certificate outside its validity period |
 
 Run `webauthn-audit rules` for normative links, or `webauthn-audit explain <RULE_ID>`
 for full rationale and remediation. The CLI is the canonical, version-specific rule

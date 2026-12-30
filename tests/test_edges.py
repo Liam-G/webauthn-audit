@@ -179,3 +179,70 @@ def test_checked_in_json_schemas_parse() -> None:
     report = json.loads((root / "schemas/report.schema.json").read_text())
     assert envelope["$schema"].endswith("2020-12/schema")
     assert report["properties"]["schemaVersion"]["const"] == "1.0"
+
+
+def _nested(depth: int) -> str:
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.parametrize("depth", [500, 200_000])
+def test_deeply_nested_json_is_an_error_not_a_traceback(tmp_path, capsys, depth: int) -> None:
+    artifact = tmp_path / "deep.json"
+    artifact.write_text('{"challenge":' + _nested(depth) + "}")
+    assert main(["lint", str(artifact)]) == 3
+    assert "nested too deeply" in capsys.readouterr().err
+    baseline = tmp_path / "good.json"
+    baseline.write_text(json.dumps({"publicKey": {"challenge": b64(b"c" * 32)}}))
+    assert main(["lint", str(baseline), "--baseline", str(artifact)]) == 3
+
+    value = authentication_envelope()
+    client_data = '{"type":"webauthn.get","origin":' + _nested(depth) + "}"
+    value["credential"]["response"]["clientDataJSON"] = b64(client_data.encode())
+    result = Auditor(Policy()).audit(value)
+    assert "WAC-001" in {finding.rule.id for finding in result.findings}
+    render_json(result, Policy())
+
+
+def test_client_data_with_an_oversized_integer_is_a_finding() -> None:
+    value = authentication_envelope()
+    value["credential"]["response"]["clientDataJSON"] = b64(b'{"type":' + b"1" * 5000 + b"}")
+    result = Auditor(Policy()).audit(value)
+    assert "WAC-001" in {finding.rule.id for finding in result.findings}
+
+
+@pytest.mark.parametrize("selection", [None, [], "required"])
+def test_malformed_authenticator_selection_does_not_crash(selection) -> None:
+    value = registration_envelope()
+    value["creationOptions"]["publicKey"]["authenticatorSelection"] = selection
+    found = {f.rule.id for f in Auditor(Policy.for_profile("passkey")).audit(value).findings}
+    assert "WAC-012" in found
+
+
+def test_unhashable_enumeration_values_are_unknown_values() -> None:
+    value = authentication_envelope()
+    options = value["requestOptions"]["publicKey"]
+    options["hints"] = [{}]
+    options["allowCredentials"][0]["transports"] = [["usb"]]
+    pointers = {
+        f.location.pointer
+        for f in Auditor(Policy()).audit(value).findings
+        if f.rule.id == "WAC-040"
+    }
+    assert pointers == {"/options/hints", "/options/allowCredentials/0/transports"}
+    registration = registration_envelope()
+    registration["credential"]["response"]["transports"] = [{}]
+    assert "WAC-040" in {f.rule.id for f in Auditor(Policy()).audit(registration).findings}
+
+
+@pytest.mark.parametrize("arguments", [["lint"], ["lint", "x", "--fail-on", "urgent"], ["bogus"]])
+def test_usage_errors_exit_three(arguments: list[str], capsys) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(arguments)
+    assert caught.value.code == 3
+    assert "error:" in capsys.readouterr().err
+
+
+def test_rp_id_with_a_lone_surrogate_is_a_mismatch() -> None:
+    value = authentication_envelope()
+    value["expected"]["rpId"] = "\ud800"
+    assert "WAC-010" in {f.rule.id for f in Auditor(Policy()).audit(value).findings}

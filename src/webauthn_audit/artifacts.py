@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from .cbor import CBORError, decode_one
-from .codec import DecodeError, b64url_decode, json_from_b64url
+from .codec import DecodeError, b64url_decode, json_from_b64url, parse_json
 
 
 class ArtifactError(ValueError):
@@ -61,8 +60,8 @@ def load_json(path: Path, *, max_bytes: int = 2_097_152) -> Any:
     if size > max_bytes:
         raise ArtifactError(f"{path} exceeds {max_bytes} bytes")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return parse_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         raise ArtifactError(f"cannot load JSON from {path}: {exc}") from exc
 
 
@@ -206,7 +205,7 @@ def rp_id_matches_origin(rp_id: str, origin: str) -> bool:
 
 
 def rp_hash(rp_id: str) -> bytes:
-    return hashlib.sha256(rp_id.encode("utf-8")).digest()
+    return hashlib.sha256(rp_id.encode("utf-8", "surrogatepass")).digest()
 
 
 def envelope_parts(

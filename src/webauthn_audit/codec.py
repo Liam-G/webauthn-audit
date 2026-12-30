@@ -5,9 +5,31 @@ import binascii
 import json
 from typing import Any
 
+MAX_JSON_DEPTH = 64
+
 
 class DecodeError(ValueError):
     """A WebAuthn value could not be decoded safely."""
+
+
+def parse_json(text: str) -> Any:
+    """Parse JSON whose nesting is shallow enough to be processed and reported recursively."""
+    try:
+        value = json.loads(text)
+    except RecursionError:
+        raise DecodeError("JSON is nested too deeply") from None
+    level = [value]
+    for _ in range(MAX_JSON_DEPTH):
+        children: list[Any] = []
+        for item in level:
+            if isinstance(item, dict):
+                children.extend(item.values())
+            elif isinstance(item, list):
+                children.extend(item)
+        if not children:
+            return value
+        level = children
+    raise DecodeError("JSON is nested too deeply")
 
 
 def b64url_decode(value: Any, *, field: str, max_bytes: int = 1_048_576) -> bytes:
@@ -40,8 +62,10 @@ def b64url_encode(value: bytes) -> str:
 def json_from_b64url(value: Any, *, field: str) -> dict[str, Any]:
     raw = b64url_decode(value, field=field)
     try:
-        decoded = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        decoded = parse_json(raw.decode("utf-8"))
+    except DecodeError as exc:
+        raise DecodeError(f"{field}: {exc}") from exc
+    except ValueError as exc:  # also integers longer than Python converts
         raise DecodeError(f"{field} is not valid UTF-8 JSON") from exc
     if not isinstance(decoded, dict):
         raise DecodeError(f"{field} JSON must be an object")

@@ -2,20 +2,28 @@ name: WebAuthn Audit
 description: Audit WebAuthn/passkey artifacts and upload SARIF
 inputs:
   artifacts:
-    description: Space-separated JSON artifact or directory paths
+    description: JSON artifact or directory paths, separated by spaces or line breaks
     required: true
   profile:
-    description: Policy profile (baseline, passkey, or high-assurance)
-    default: passkey
+    description: >-
+      Policy profile (baseline, passkey, or high-assurance). When empty, the configuration file
+      decides, or passkey is used if there is no configuration file
+    required: false
+    default: ""
   config:
     description: Optional path to a webauthn-audit TOML configuration file
     required: false
     default: ""
   fail-on:
-    description: Minimum severity threshold to fail the check (info, low, medium, high, or critical)
-    default: medium
+    description: >-
+      Minimum severity to fail the check (info, low, medium, high, or critical). When empty, the
+      configuration file or profile decides
+    required: false
+    default: ""
   verify-crypto:
-    description: Optional cryptographic verification mode (auto, true, or false)
+    description: >-
+      Cryptographic verification: auto verifies what it can, true also makes everything signed
+      that could not be verified a finding, false turns it off
     required: false
     default: auto
 runs:
@@ -30,7 +38,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        if [[ -z "${WEBAUTHN_ARTIFACTS// }" ]]; then
+        if [[ -z "${WEBAUTHN_ARTIFACTS//[[:space:]]/}" ]]; then
           echo "::error::'artifacts' input must not be empty."
           exit 3
         fi
@@ -63,10 +71,10 @@ runs:
         WEBAUTHN_VERIFY_CRYPTO: ${{ inputs.verify-crypto }}
       run: |
         set -euo pipefail
-        if [[ "$WEBAUTHN_VERIFY_CRYPTO" == "true" ]]; then
-          python -m pip install "${ACTION_PATH}[crypto]"
-        else
+        if [[ "$WEBAUTHN_VERIFY_CRYPTO" == "false" ]]; then
           python -m pip install "$ACTION_PATH"
+        else
+          python -m pip install "${ACTION_PATH}[crypto]"
         fi
 
     - id: audit
@@ -80,14 +88,23 @@ runs:
         WEBAUTHN_VERIFY_CRYPTO: ${{ inputs.verify-crypto }}
       run: |
         set -euo pipefail
-        read -r -a artifact_paths <<< "$WEBAUTHN_ARTIFACTS"
+        # Without -d '' read stops at the first line break. It returns 1 at the end of the input.
+        read -r -d '' -a artifact_paths <<< "$WEBAUTHN_ARTIFACTS" || true
         cmd=(
           webauthn-audit lint "${artifact_paths[@]}"
-          --profile "$WEBAUTHN_PROFILE"
-          --fail-on "$WEBAUTHN_FAIL_ON"
           --format sarif
           --output webauthn-audit.sarif
         )
+        # Command-line options override the configuration file, so pass only what was requested.
+        if [[ -z "$WEBAUTHN_PROFILE" && -z "$WEBAUTHN_CONFIG" ]]; then
+          WEBAUTHN_PROFILE=passkey
+        fi
+        if [[ -n "$WEBAUTHN_PROFILE" ]]; then
+          cmd+=(--profile "$WEBAUTHN_PROFILE")
+        fi
+        if [[ -n "$WEBAUTHN_FAIL_ON" ]]; then
+          cmd+=(--fail-on "$WEBAUTHN_FAIL_ON")
+        fi
         if [[ -n "$WEBAUTHN_CONFIG" ]]; then
           cmd+=(--config "$WEBAUTHN_CONFIG")
         fi

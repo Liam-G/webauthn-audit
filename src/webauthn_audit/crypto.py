@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,6 +15,7 @@ try:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+    from cryptography.x509.oid import NameOID
 
     CRYPTO_AVAILABLE = True
 except ImportError:  # pragma: no cover - exercised in minimal environment without [crypto]
@@ -35,6 +38,9 @@ SUPPORTED_ALGORITHMS: dict[int, str] = {
 }
 
 FIDO_AAGUID_OID = "1.3.6.1.4.1.45724.1.1.4"
+CRYPTO_INSTALL_HINT = "install webauthn-audit[crypto] to enable cryptographic verification"
+PACKED_SUBJECT_OU = "Authenticator Attestation"
+COSE_LABEL_PATTERN = re.compile(r"0|-?[1-9][0-9]{0,9}")
 
 
 class CryptoError(ValueError):
@@ -51,6 +57,8 @@ class VerificationResult:
     detail: str
     algorithm: int | None = None
     mode: str | None = None
+    # Points for human review that do not change a "verified" status.
+    notes: tuple[str, ...] = ()
 
 
 def is_crypto_available() -> bool:
@@ -83,9 +91,7 @@ def parse_cose_key_input(value: Any) -> dict[Any, Any]:
     if isinstance(value, dict):
         normalized: dict[Any, Any] = {}
         for key, item in value.items():
-            if isinstance(key, str) and (
-                key.isdigit() or (key.startswith("-") and key[1:].isdigit())
-            ):
+            if isinstance(key, str) and COSE_LABEL_PATTERN.fullmatch(key):
                 normalized[int(key)] = item
             else:
                 normalized[key] = item
@@ -192,6 +198,21 @@ def cose_key_to_public_key(cose_key: dict[Any, Any]) -> Any:
     raise CryptoError(f"unsupported COSE key type {kty}")
 
 
+def _fail_closed(
+    check: Callable[[], VerificationResult], algorithm: int | None, mode: str
+) -> VerificationResult:
+    """Turn every error raised by hostile keys and certificates into a failed verification."""
+    try:
+        return check()
+    except CryptoError as exc:
+        detail = str(exc)
+    except Exception as exc:
+        # cryptography raises InvalidVersion, DuplicateExtension, UnsupportedAlgorithm, KeyError
+        # and others for malformed certificates, often only when an attribute is first read.
+        detail = f"malformed or unsupported cryptographic material ({type(exc).__name__})"
+    return VerificationResult("failed", detail, algorithm, mode)
+
+
 def _verify_signature_with_key(
     public_key: Any,
     alg: int,
@@ -252,7 +273,7 @@ def _verify_signature_with_key(
                 data,
                 padding.PSS(
                     mgf=padding.MGF1(hashes.SHA256()),
-                    salt_length=padding.PSS.AUTO,
+                    salt_length=padding.PSS.DIGEST_LENGTH,  # RFC 8230 §2
                 ),
                 hashes.SHA256(),
             )
@@ -315,25 +336,119 @@ def verify_assertion_signature(
             algorithm=alg,
             mode="assertion",
         )
-    try:
-        public_key = cose_key_to_public_key(cose_key)
-    except CryptoError as exc:
-        return VerificationResult(
-            status="failed",
-            detail=str(exc),
-            algorithm=alg,
-            mode="assertion",
-        )
     signed_data = auth_data_raw + hashlib.sha256(client_data_raw).digest()
-    return _verify_signature_with_key(public_key, alg, signature, signed_data, mode="assertion")
+    return _fail_closed(
+        lambda: _verify_signature_with_key(
+            cose_key_to_public_key(cose_key), alg, signature, signed_data, mode="assertion"
+        ),
+        alg,
+        "assertion",
+    )
 
 
-def _check_cert_time_validity(cert: Any, *, now: datetime) -> str | None:
-    if cert.not_valid_before_utc > now:
-        return "attestation certificate is not yet valid"
-    if cert.not_valid_after_utc < now:
-        return "attestation certificate is expired"
-    return None
+def _load_certificates(x5c: Any) -> list[Any]:
+    if (
+        not isinstance(x5c, list)
+        or not x5c
+        or not all(isinstance(item, bytes) and item for item in x5c)
+    ):
+        raise CryptoError("x5c must be a non-empty list of DER certificates")
+    certificates = []
+    for index, der in enumerate(x5c):
+        try:
+            certificates.append(x509.load_der_x509_certificate(der))
+        except ValueError as exc:
+            raise CryptoError(f"x5c[{index}] is not a valid X.509 certificate: {exc}") from exc
+    return certificates
+
+
+def _validity_notes(certificates: list[Any], now: datetime | None) -> list[str]:
+    """Describe certificates outside their validity period.
+
+    WebAuthn does not make this a failure, and old captures are audited long after the ceremony.
+    """
+    now = now or datetime.now(timezone.utc)
+    notes = []
+    for index, certificate in enumerate(certificates):
+        if certificate.not_valid_before_utc > now:
+            notes.append(f"x5c[{index}]: attestation certificate is not yet valid")
+        elif certificate.not_valid_after_utc < now:
+            notes.append(f"x5c[{index}]: attestation certificate is expired")
+    return notes
+
+
+def _is_ca(certificate: Any) -> bool | None:
+    """Return the BasicConstraints CA flag, or None when the extension is absent."""
+    try:
+        extension = certificate.extensions.get_extension_for_class(x509.BasicConstraints)
+    except x509.ExtensionNotFound:
+        return None
+    return bool(extension.value.ca)
+
+
+def _check_packed_certificates(certificates: list[Any], aaguid: bytes | None) -> None:
+    """Enforce WebAuthn Level 3 §8.2.1 and the x5c chain."""
+    leaf = certificates[0]
+    if leaf.version != x509.Version.v3:
+        raise CryptoError("packed attestation certificate must be X.509 v3")
+    for label, oid in (
+        ("C", NameOID.COUNTRY_NAME),
+        ("O", NameOID.ORGANIZATION_NAME),
+        ("OU", NameOID.ORGANIZATIONAL_UNIT_NAME),
+        ("CN", NameOID.COMMON_NAME),
+    ):
+        if not any(attribute.value for attribute in leaf.subject.get_attributes_for_oid(oid)):
+            raise CryptoError(f"packed attestation certificate subject lacks {label}")
+    units = leaf.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+    if not any(attribute.value == PACKED_SUBJECT_OU for attribute in units):
+        raise CryptoError(
+            f"packed attestation certificate subject OU must be {PACKED_SUBJECT_OU!r}"
+        )
+    leaf_is_ca = _is_ca(leaf)
+    if leaf_is_ca is None:
+        raise CryptoError("packed attestation leaf certificate lacks BasicConstraints extension")
+    if leaf_is_ca:
+        raise CryptoError("packed attestation leaf cert must have BasicConstraints CA=false")
+    try:
+        extension = leaf.extensions.get_extension_for_oid(x509.ObjectIdentifier(FIDO_AAGUID_OID))
+    except x509.ExtensionNotFound:
+        pass
+    else:
+        if extension.critical:
+            raise CryptoError("packed attestation cert AAGUID extension must not be critical")
+        if aaguid is not None and extension.value.value != b"\x04\x10" + aaguid:
+            raise CryptoError("packed attestation cert AAGUID extension mismatches authData")
+    for index, (certificate, issuer) in enumerate(
+        zip(certificates, certificates[1:], strict=False)
+    ):
+        if not _is_ca(issuer):
+            raise CryptoError(f"x5c[{index + 1}] issues a certificate but is not a CA")
+        try:
+            certificate.verify_directly_issued_by(issuer)
+        except (ValueError, TypeError, InvalidSignature) as exc:
+            raise CryptoError(
+                f"packed attestation certificate chain error at x5c[{index}]: "
+                f"{exc or type(exc).__name__}"
+            ) from exc
+
+
+def _verify_packed_x5c(
+    x5c: Any,
+    alg: int,
+    sig: bytes,
+    verification_data: bytes,
+    *,
+    aaguid: bytes | None,
+    now: datetime | None,
+) -> VerificationResult:
+    certificates = _load_certificates(x5c)
+    outcome = _verify_signature_with_key(
+        certificates[0].public_key(), alg, sig, verification_data, mode="packed-x5c"
+    )
+    if outcome.status != "verified":
+        return outcome
+    _check_packed_certificates(certificates, aaguid)
+    return replace(outcome, notes=tuple(_validity_notes(certificates, now)))
 
 
 def verify_packed_attestation(
@@ -364,100 +479,12 @@ def verify_packed_attestation(
     verification_data = auth_data_raw + hashlib.sha256(client_data_raw).digest()
 
     if "x5c" in att_stmt:
-        x5c = att_stmt.get("x5c")
-        if (
-            not isinstance(x5c, list)
-            or not x5c
-            or not all(isinstance(item, bytes) and item for item in x5c)
-        ):
-            return VerificationResult(
-                status="failed",
-                detail="packed attestation x5c must be a non-empty list of DER certificates",
-                algorithm=alg,
-                mode="packed-x5c",
-            )
-        certs: list[Any] = []
-        for idx, cert_der in enumerate(x5c):
-            try:
-                certs.append(x509.load_der_x509_certificate(cert_der))
-            except ValueError as exc:
-                return VerificationResult(
-                    status="failed",
-                    detail=f"packed attestation x5c[{idx}] is not a valid X.509 certificate: {exc}",
-                    algorithm=alg,
-                    mode="packed-x5c",
-                )
-        leaf = certs[0]
-        if leaf.version != x509.Version.v3:
-            return VerificationResult(
-                status="failed",
-                detail="packed attestation certificate must be X.509 v3",
-                algorithm=alg,
-                mode="packed-x5c",
-            )
-        if not list(leaf.subject):
-            return VerificationResult(
-                status="failed",
-                detail="packed attestation certificate subject must be non-empty",
-                algorithm=alg,
-                mode="packed-x5c",
-            )
-        try:
-            bc = leaf.extensions.get_extension_for_class(x509.BasicConstraints).value
-            if bc.ca:
-                return VerificationResult(
-                    status="failed",
-                    detail="packed attestation leaf cert must have BasicConstraints CA=false",
-                    algorithm=alg,
-                    mode="packed-x5c",
-                )
-        except x509.ExtensionNotFound:
-            return VerificationResult(
-                status="failed",
-                detail="packed attestation leaf certificate lacks BasicConstraints extension",
-                algorithm=alg,
-                mode="packed-x5c",
-            )
-        check_time = now or datetime.now(timezone.utc)
-        for idx, cert in enumerate(certs):
-            time_err = _check_cert_time_validity(cert, now=check_time)
-            if time_err is not None:
-                return VerificationResult(
-                    status="failed",
-                    detail=f"x5c[{idx}]: {time_err}",
-                    algorithm=alg,
-                    mode="packed-x5c",
-                )
-        if aaguid is not None:
-            try:
-                ext = leaf.extensions.get_extension_for_oid(x509.ObjectIdentifier(FIDO_AAGUID_OID))
-                ext_bytes = ext.value.value
-                if not (
-                    isinstance(ext_bytes, bytes)
-                    and len(ext_bytes) == 18
-                    and ext_bytes[:2] == b"\x04\x10"
-                    and ext_bytes[2:] == aaguid
-                ):
-                    return VerificationResult(
-                        status="failed",
-                        detail="packed attestation cert AAGUID extension mismatches authData",
-                        algorithm=alg,
-                        mode="packed-x5c",
-                    )
-            except x509.ExtensionNotFound:
-                pass
-        for idx in range(len(certs) - 1):
-            try:
-                certs[idx].verify_directly_issued_by(certs[idx + 1])
-            except (ValueError, TypeError, InvalidSignature) as exc:
-                return VerificationResult(
-                    status="failed",
-                    detail=f"packed attestation certificate chain error at x5c[{idx}]: {exc}",
-                    algorithm=alg,
-                    mode="packed-x5c",
-                )
-        return _verify_signature_with_key(
-            leaf.public_key(), alg, sig, verification_data, mode="packed-x5c"
+        return _fail_closed(
+            lambda: _verify_packed_x5c(
+                att_stmt["x5c"], alg, sig, verification_data, aaguid=aaguid, now=now
+            ),
+            alg,
+            "packed-x5c",
         )
 
     # Self attestation
@@ -479,16 +506,17 @@ def verify_packed_attestation(
             algorithm=alg,
             mode="packed-self",
         )
-    try:
-        public_key = cose_key_to_public_key(credential_public_key)
-    except CryptoError as exc:
-        return VerificationResult(
-            status="failed",
-            detail=str(exc),
-            algorithm=alg,
+    return _fail_closed(
+        lambda: _verify_signature_with_key(
+            cose_key_to_public_key(credential_public_key),
+            alg,
+            sig,
+            verification_data,
             mode="packed-self",
-        )
-    return _verify_signature_with_key(public_key, alg, sig, verification_data, mode="packed-self")
+        ),
+        alg,
+        "packed-self",
+    )
 
 
 def verify_fido_u2f_attestation(
@@ -507,49 +535,33 @@ def verify_fido_u2f_attestation(
             detail="optional 'cryptography' package is not installed",
             mode="fido-u2f",
         )
+    return _fail_closed(
+        lambda: _verify_fido_u2f(
+            att_stmt, rp_id_hash, credential_id, credential_public_key, client_data_raw, now
+        ),
+        COSE_ES256,
+        "fido-u2f",
+    )
+
+
+def _verify_fido_u2f(
+    att_stmt: dict[Any, Any],
+    rp_id_hash: bytes,
+    credential_id: bytes | None,
+    credential_public_key: dict[Any, Any] | None,
+    client_data_raw: bytes,
+    now: datetime | None,
+) -> VerificationResult:
     sig = att_stmt.get("sig")
     x5c = att_stmt.get("x5c")
-    if (
-        not isinstance(sig, bytes)
-        or not isinstance(x5c, list)
-        or len(x5c) != 1
-        or not isinstance(x5c[0], bytes)
-        or not x5c[0]
-    ):
-        return VerificationResult(
-            status="failed",
-            detail="fido-u2f attestation requires byte string 'sig' and single-cert 'x5c'",
-            algorithm=COSE_ES256,
-            mode="fido-u2f",
-        )
-    try:
-        att_cert = x509.load_der_x509_certificate(x5c[0])
-    except ValueError as exc:
-        return VerificationResult(
-            status="failed",
-            detail=f"fido-u2f attestation x5c[0] is not a valid X.509 certificate: {exc}",
-            algorithm=COSE_ES256,
-            mode="fido-u2f",
-        )
-    check_time = now or datetime.now(timezone.utc)
-    time_err = _check_cert_time_validity(att_cert, now=check_time)
-    if time_err is not None:
-        return VerificationResult(
-            status="failed",
-            detail=time_err,
-            algorithm=COSE_ES256,
-            mode="fido-u2f",
-        )
-    att_pub = att_cert.public_key()
+    if not isinstance(sig, bytes) or not isinstance(x5c, list) or len(x5c) != 1:
+        raise CryptoError("fido-u2f attestation requires byte string 'sig' and single-cert 'x5c'")
+    certificates = _load_certificates(x5c)
+    att_pub = certificates[0].public_key()
     if not isinstance(att_pub, ec.EllipticCurvePublicKey) or not isinstance(
         att_pub.curve, ec.SECP256R1
     ):
-        return VerificationResult(
-            status="failed",
-            detail="fido-u2f attestation certificate public key must be EC P-256",
-            algorithm=COSE_ES256,
-            mode="fido-u2f",
-        )
+        raise CryptoError("fido-u2f attestation certificate public key must be EC P-256")
     if (
         not isinstance(credential_public_key, dict)
         or credential_public_key.get(1) != 2
@@ -560,13 +572,13 @@ def verify_fido_u2f_attestation(
         or len(credential_public_key[-3]) != 32
         or not credential_id
     ):
-        return VerificationResult(
-            status="failed",
-            detail="fido-u2f requires an EC P-256 credentialPublicKey and credentialId",
-            algorithm=COSE_ES256,
-            mode="fido-u2f",
-        )
+        raise CryptoError("fido-u2f requires an EC P-256 credentialPublicKey and credentialId")
     public_key_u2f = b"\x04" + credential_public_key[-2] + credential_public_key[-3]
     client_data_hash = hashlib.sha256(client_data_raw).digest()
     verification_data = b"\x00" + rp_id_hash + client_data_hash + credential_id + public_key_u2f
-    return _verify_signature_with_key(att_pub, COSE_ES256, sig, verification_data, mode="fido-u2f")
+    outcome = _verify_signature_with_key(
+        att_pub, COSE_ES256, sig, verification_data, mode="fido-u2f"
+    )
+    if outcome.status != "verified":
+        return outcome
+    return replace(outcome, notes=tuple(_validity_notes(certificates, now)))

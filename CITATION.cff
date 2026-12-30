@@ -8,5 +8,5 @@ authors:
 repository-code: https://github.com/Liam-G/webauthn-audit
 url: https://github.com/Liam-G/webauthn-audit
 license: MIT
-version: 0.2.0
-date-released: 2026-12-29
+version: 0.2.1
+date-released: 2026-12-30

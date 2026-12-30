@@ -19,6 +19,7 @@ from .catalog import RULES
 from .cbor import CBORError
 from .codec import DecodeError, b64url_decode, safe_summary
 from .crypto import (
+    CRYPTO_INSTALL_HINT,
     is_crypto_available,
     parse_cose_key_input,
     require_crypto,
@@ -57,7 +58,24 @@ KNOWN_EXTENSIONS = {
     "thirdPartyPayment",
     "supplementalPubKeys",
 }
+# "failed" has its own finding; "not-applicable" means that nothing in the artifact is signed.
+SETTLED_CRYPTO_STATUSES = frozenset({"verified", "failed", "not-applicable"})
+# Verified against a certificate from the response itself, which proves nothing about its issuer.
+CERTIFICATE_MODES = frozenset({"packed-x5c", "fido-u2f"})
 PII_USER_HANDLE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$|^[+]?[0-9][0-9 .()/-]{6,}$")
+
+
+def _user_verification(options: dict[str, Any], kind: str) -> Any:
+    if kind != "registration":
+        return options.get("userVerification")
+    selection = options.get("authenticatorSelection")
+    return selection.get("userVerification") if isinstance(selection, dict) else None
+
+
+def _all_known(values: Any, known: set[str]) -> bool:
+    return isinstance(values, list) and all(
+        isinstance(value, str) and value in known for value in values
+    )
 
 
 class Auditor:
@@ -71,6 +89,12 @@ class Auditor:
             require_crypto()
         self.artifact = artifact
         self.result.artifacts.append(artifact)
+        self.result.observations.pop("cryptoVerification", None)
+        self._audit(value)
+        self._require_crypto_outcome()
+        return self.result
+
+    def _audit(self, value: Any) -> None:
         options, credential, expected = envelope_parts(value)
         if options is None and credential is None:
             self._emit(
@@ -78,14 +102,19 @@ class Auditor:
                 "Artifact is not a recognized WebAuthn options, credential, or envelope",
                 "",
             )
-            return self.result
+            return
 
         raw_envelope = value if isinstance(value, dict) else {}
         kind = response_kind(credential) if credential else None
         option_kind = self._option_kind(options) if options else None
         if options:
             self._audit_options(options, option_kind or "authentication", expected)
-        if credential:
+        if credential is None:
+            if raw_envelope.get("credential") is not None:
+                self._emit("WAC-030", "Credential must be an object", "/credential")
+            else:
+                self._record_crypto("not-applicable", "the artifact contains no signed response")
+        else:
             if kind is None:
                 self._emit(
                     "WAC-030",
@@ -96,7 +125,26 @@ class Auditor:
                 self._audit_credential(
                     credential, kind, options, expected, raw_envelope=raw_envelope
                 )
-        return self.result
+
+    def _record_crypto(self, status: str, detail: str | None = None, **fields: Any) -> None:
+        observation = {**fields, "status": status}
+        if detail is not None:
+            observation["detail"] = detail
+        self.result.observations["cryptoVerification"] = observation
+
+    def _require_crypto_outcome(self) -> None:
+        """Make sure every audit states a cryptographic outcome, and fail when it was required."""
+        if "cryptoVerification" not in self.result.observations:
+            self._record_crypto("skipped", "the response could not be parsed")
+        outcome = self.result.observations["cryptoVerification"]
+        if self.policy.verify_crypto is True and outcome["status"] not in SETTLED_CRYPTO_STATUSES:
+            self._emit(
+                "WAC-048",
+                f"Required cryptographic verification was not performed ({outcome['detail']})",
+                "",
+                status=outcome["status"],
+                reason=outcome["detail"],
+            )
 
     @staticmethod
     def _option_kind(options: dict[str, Any] | None) -> str | None:
@@ -191,11 +239,7 @@ class Auditor:
         if extensions is not None and not isinstance(extensions, dict):
             self._emit("WAC-031", "extensions must be an object", "/options/extensions")
 
-        uv = (
-            options.get("authenticatorSelection", {}).get("userVerification")
-            if kind == "registration"
-            else options.get("userVerification")
-        )
+        uv = _user_verification(options, kind)
         if not isinstance(uv, str):
             uv = "preferred"
         if self.policy.require_user_verification and uv != "required":
@@ -328,10 +372,7 @@ class Auditor:
                         length=len(credential_id),
                     )
                 seen.add(credential_id)
-            transports = descriptor.get("transports", [])
-            if not isinstance(transports, list) or any(
-                t not in VALID_TRANSPORTS for t in transports
-            ):
+            if not _all_known(descriptor.get("transports", []), VALID_TRANSPORTS):
                 self._emit(
                     "WAC-040",
                     "Credential descriptor contains an unknown transport",
@@ -341,7 +382,7 @@ class Auditor:
     def _audit_hints(self, hints: Any, pointer: str) -> None:
         if hints is None:
             return
-        if not isinstance(hints, list) or any(hint not in VALID_HINTS for hint in hints):
+        if not _all_known(hints, VALID_HINTS):
             self._emit("WAC-040", "Options contain an unknown authenticator hint", pointer)
 
     def _audit_credential(
@@ -406,10 +447,7 @@ class Auditor:
                     base + "/response/signature",
                 )
         if kind == "registration":
-            transports = body.get("transports", [])
-            if not isinstance(transports, list) or any(
-                item not in VALID_TRANSPORTS for item in transports
-            ):
+            if not _all_known(body.get("transports", []), VALID_TRANSPORTS):
                 self._emit(
                     "WAC-040",
                     "Registration response contains an unknown transport",
@@ -441,7 +479,7 @@ class Auditor:
         if kind == "registration":
             self._audit_attestation(fmt, statement, base)
             self._audit_public_key(auth_data, raw_id, options, body, base)
-            if fmt in ("packed", "fido-u2f") and statement is not None:
+            if fmt is not None and statement is not None:
                 self._audit_attestation_crypto(fmt, statement, auth_data, client_data_raw, base)
         else:
             self._audit_assertion_binding(credential, raw_id, options, expected, base)
@@ -574,12 +612,7 @@ class Auditor:
             expected.get("requireUserVerification")
         )
         if options:
-            configured_uv = (
-                options.get("authenticatorSelection", {}).get("userVerification")
-                if kind == "registration"
-                else options.get("userVerification")
-            )
-            require_uv = require_uv or configured_uv == "required"
+            require_uv = require_uv or _user_verification(options, kind) == "required"
         if require_uv and not data.uv:
             self._emit(
                 "WAC-013",
@@ -699,23 +732,30 @@ class Auditor:
         client_data_raw: bytes | None,
         base: str,
     ) -> None:
-        requirements = ATTESTATION_FIELDS.get(fmt, frozenset())
-        if not requirements.issubset(statement) or client_data_raw is None or not auth_data.raw:
+        fields: dict[str, Any] = {"type": "attestation", "format": fmt}
+        if fmt == "none":
+            self._record_crypto("not-applicable", "attestation format none is not signed", **fields)
             return
         if self.policy.verify_crypto is False:
-            self.result.observations["cryptoVerification"] = {
-                "type": "attestation",
-                "format": fmt,
-                "status": "disabled",
-            }
+            self._record_crypto("disabled", **fields)
+            return
+        if fmt not in ("packed", "fido-u2f"):
+            self._record_crypto(
+                "unsupported",
+                f"attestation format {fmt!r} cannot be verified by this tool",
+                **fields,
+            )
+            return
+        if not ATTESTATION_FIELDS[fmt].issubset(statement):
+            self._record_crypto(
+                "skipped", "the attestation statement lacks required fields", **fields
+            )
+            return
+        if client_data_raw is None:
+            self._record_crypto("skipped", "clientDataJSON could not be decoded", **fields)
             return
         if not is_crypto_available():
-            self.result.observations["cryptoVerification"] = {
-                "type": "attestation",
-                "format": fmt,
-                "status": "unavailable",
-                "detail": "install webauthn-audit[crypto] to enable cryptographic verification",
-            }
+            self._record_crypto("unavailable", CRYPTO_INSTALL_HINT, **fields)
             return
         if fmt == "packed":
             outcome = verify_packed_attestation(
@@ -733,23 +773,28 @@ class Auditor:
                 auth_data.credential_public_key,
                 client_data_raw,
             )
-        self.result.observations["cryptoVerification"] = {
-            "type": "attestation",
-            "format": fmt,
-            "mode": outcome.mode,
-            "status": outcome.status,
-            "algorithm": outcome.algorithm,
-        }
+        if outcome.mode in CERTIFICATE_MODES:
+            fields["trustAnchor"] = "not-checked"
+        self._record_crypto(
+            outcome.status,
+            None if outcome.status == "verified" else outcome.detail,
+            mode=outcome.mode,
+            algorithm=outcome.algorithm,
+            **fields,
+        )
+        pointer = base + "/response/attestationObject/attStmt"
         if outcome.status == "failed":
             self._emit(
                 "WAC-047",
                 f"Attestation cryptographic verification failed ({outcome.detail})",
-                base + "/response/attestationObject/attStmt",
+                pointer,
                 format=fmt,
                 mode=outcome.mode,
                 algorithm=outcome.algorithm,
                 reason=outcome.detail,
             )
+        for note in outcome.notes:
+            self._emit("WAC-049", note, pointer + "/x5c", format=fmt)
 
     def _audit_public_key(
         self,
@@ -935,37 +980,42 @@ class Auditor:
         raw_envelope: dict[str, Any],
         base: str,
     ) -> None:
-        raw_key = expected.get("credentialPublicKey")
-        key_pointer = "/expected/credentialPublicKey"
-        if raw_key is None and "credentialPublicKey" in raw_envelope:
-            raw_key = raw_envelope.get("credentialPublicKey")
-            key_pointer = "/credentialPublicKey"
-        if raw_key is None or signature is None or client_data_raw is None or not auth_data.raw:
-            return
         if self.policy.verify_crypto is False:
-            self.result.observations["cryptoVerification"] = {
-                "type": "assertion",
-                "status": "disabled",
-            }
+            self._record_crypto("disabled", type="assertion")
+            return
+        raw_key = expected.get("credentialPublicKey")
+        missing = None
+        if raw_key is None:
+            # A key delivered next to the response is as untrusted as the response itself.
+            missing = (
+                "the top-level credentialPublicKey is not trusted; supply the stored key as "
+                "expected.credentialPublicKey"
+                if "credentialPublicKey" in raw_envelope
+                else "expected.credentialPublicKey was not supplied"
+            )
+        elif signature is None:
+            missing = "the signature is missing or could not be decoded"
+        elif client_data_raw is None:
+            missing = "clientDataJSON could not be decoded"
+        if missing is not None or signature is None or client_data_raw is None:
+            self._record_crypto("skipped", missing, type="assertion")
             return
         if not is_crypto_available():
-            self.result.observations["cryptoVerification"] = {
-                "type": "assertion",
-                "status": "unavailable",
-                "detail": "install webauthn-audit[crypto] to enable cryptographic verification",
-            }
+            self._record_crypto("unavailable", CRYPTO_INSTALL_HINT, type="assertion")
             return
         try:
             cose_key = parse_cose_key_input(raw_key)
         except (DecodeError, CBORError) as exc:
-            self._emit("WAC-001", str(exc), key_pointer)
+            self._emit("WAC-001", str(exc), "/expected/credentialPublicKey")
+            self._record_crypto("skipped", str(exc), type="assertion")
             return
         outcome = verify_assertion_signature(cose_key, auth_data.raw, client_data_raw, signature)
-        self.result.observations["cryptoVerification"] = {
-            "type": "assertion",
-            "status": outcome.status,
-            "algorithm": outcome.algorithm,
-        }
+        self._record_crypto(
+            outcome.status,
+            None if outcome.status == "verified" else outcome.detail,
+            type="assertion",
+            algorithm=outcome.algorithm,
+        )
         if outcome.status == "failed":
             self._emit(
                 "WAC-046",
@@ -1061,11 +1111,15 @@ def audit_files(paths: list[Path], policy: Policy) -> AuditResult:
         raise ArtifactError("artifact count exceeds the 1000-file limit")
     if not expanded:
         raise ArtifactError("no JSON artifacts found")
+    by_artifact: dict[str, dict[str, Any]] = {}
     for path in expanded:
         value = load_json(path)
         result = Auditor(policy).audit(value, str(path))
         combined.artifacts.extend(result.artifacts)
         combined.findings.extend(result.findings)
-        if len(expanded) == 1:
-            combined.observations.update(result.observations)
+        by_artifact[str(path)] = result.observations
+    if len(by_artifact) == 1:
+        combined.observations.update(*by_artifact.values())
+    else:
+        combined.observations["byArtifact"] = by_artifact
     return combined
