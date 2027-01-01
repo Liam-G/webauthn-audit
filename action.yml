@@ -56,7 +56,7 @@ runs:
         pkg_hash="$(sha256sum "$ACTION_PATH/pyproject.toml" | awk '{print $1}')"
         echo "pkg-hash=$pkg_hash" >> "$GITHUB_OUTPUT"
 
-    - uses: actions/cache@v4
+    - uses: actions/cache@v6
       with:
         path: ~/.cache/pip
         key: webauthn-audit-pip-${{ runner.os }}-${{ inputs.verify-crypto }}-${{ steps.validate.outputs.pkg-hash }}
